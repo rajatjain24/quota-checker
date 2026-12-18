@@ -39,11 +39,27 @@ h2{font-size:16px;margin:0 0 10px;text-wrap:balance}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
 .local{font-size:13px;color:var(--muted);margin:8px 0 0}
 </style>
+<style>
+.banner{position:sticky;top:8px;z-index:5;border-radius:12px;padding:14px 18px;display:flex;gap:6px 14px;align-items:baseline;flex-wrap:wrap;box-shadow:0 6px 18px rgba(0,0,0,.18);color:#fff}
+.banner b{font-size:20px;line-height:1.2}.banner span{font-size:14px;opacity:.95}
+.banner.red{background:#c0281c}.banner.amber{background:#f79009;color:#1b1300}.banner.blue{background:#1d6fd6}.banner.green{background:#12875a}
+.banner.grey{background:var(--panel);color:var(--muted);box-shadow:none;border:1px dashed var(--line)}
+.panel{border-radius:12px;box-shadow:0 1px 2px rgba(16,24,40,.06)}
+h1{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1 small{font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--info-bg);color:var(--muted)}
+textarea{border-radius:8px}textarea:focus{border-color:var(--accent)}
+button{border-radius:8px;transition:filter .15s,transform .05s}button:active{transform:translateY(1px)}
+.tk{border-radius:12px;border-left-width:6px}.tk.p2{border-left-color:#d92d20}.tk.p4{border-left-color:#2e90fa}
+tbody tr:nth-child(even){background:var(--info-bg)}
+@media(max-width:560px){.wrap{padding:12px 10px 40px}.banner b{font-size:17px}.tile{flex-basis:100%}}
+</style>
 <main class="wrap">
   <header>
-    <h1>Quota alert checker</h1>
+    <h1>Quota alert checker <small>Daily Monitoring SOP</small></h1>
     <p class="lead">Paste the quota alert email. The page applies the Daily Monitoring SOP matrix and writes the ticket text for you to copy. Nothing leaves your browser.</p>
   </header>
+
+  <div id="banner" class="banner grey" role="status" aria-live="polite"><b id="bn-t">Paste an alert email to start</b><span id="bn-s">The result shows here and stays at the top while you scroll.</span></div>
 
   <section class="panel" aria-labelledby="in-h">
     <style>
@@ -128,7 +144,7 @@ h2{font-size:16px;margin:0 0 10px;text-wrap:balance}
     </style>
     <h2 id="r-h">4. Every row in the alert</h2>
     <div class="tw"><table id="rows"><thead><tr><th>Realm</th><th>Kind</th><th>Quota</th><th class="n">Used</th><th class="n">Limit</th><th class="n">Warn</th><th>Enforced</th><th>Status</th><th>SOP result</th></tr></thead><tbody></tbody></table></div>
-    <p class="local">Why some rows get no ticket: the SOP matrix covers API quotas with Enforced = true. Object quotas are covered only for Japan Content Objects. For rows with Enforced = false, mention them as information in the ticket or ask your lead.</p>
+    <p class="local">Why some rows get no ticket: the SOP matrix covers API quotas with Enforced = true. Object quotas are covered only for Japan Content Objects. A warn exceeded row gets a ticket only when 75% or more of the limit is used (25% availability remaining). For rows with Enforced = false, mention them as information in the ticket or ask your lead.</p>
   </section>
 
   <section class="panel">
@@ -151,6 +167,8 @@ h2{font-size:16px;margin:0 0 10px;text-wrap:balance}
 //   Japan Production Content Objects (enforced TRUE): raise ticket, tag Faizan and Chandana (L1 Sapient group).
 //   Limit exceeded -> P3 Incident. Warn exceeded -> SOP gives no priority.
 var SOP_GROUP = "APAC - ZN - O+O.NGLORA - L2";
+// "Warn Exceeded (25% availability remaining)": raise the ticket only when 75% or more of the limit is used.
+var WARN_TICKET_PCT = 75;
 
 function num(s) { return Number(String(s).replace(/,/g, "")); }
 
@@ -182,12 +200,12 @@ function parseAlert(block) {
   var dt = (block.match(/Date\s*Time\s*:\s*(.+)/i) || [])[1] || "";
   var info = parseHost(inst);
   var section = "";
-  var rows = [];
+  var rows = [], skipped = [];
   block.split(/\r?\n/).forEach(function (ln) {
     if (/Object\s+Quotas\s+Exceeded/i.test(ln)) { section = "Object"; return; }
     if (/API\s+Quotas\s+Exceeded/i.test(ln)) { section = "API"; return; }
-    var m = ln.match(/^\s*(.*?)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+(true|false)\s+(limit exceeded|warn exceeded)\s*$/i);
-    if (!m) return;
+    var m = ln.match(/^\s*(.*?)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+(true|false)\s+(limit exceeded|warn exceeded)\b[^\n]*$/i);
+    if (!m) { if (/\b(limit|warn)\s+exceeded\b/i.test(ln)) skipped.push(ln.trim()); return; }
     var raw = m[1].trim();
     if (!raw) return;
     var sec = section || (/\bapi\./.test(raw) ? "API" : "Object");
@@ -212,7 +230,7 @@ function parseAlert(block) {
       status: m[6].toLowerCase() === "limit exceeded" ? "limit" : "warn"
     });
   });
-  return { instance: inst, env: info.env, realm: info.realm, dateTime: dt.trim(), rows: rows };
+  return { instance: inst, env: info.env, realm: info.realm, dateTime: dt.trim(), rows: rows, skipped: skipped };
 }
 
 function toIST(dt) {
@@ -233,6 +251,9 @@ function classify(alert, row) {
   if (row.section === "API") {
     if (!row.enforced) {
       return { ticket: false, kind: "info", note: "No ticket (Enforced = false)" };
+    }
+    if (row.status === "warn" && row.limit > 0 && row.used / row.limit * 100 < WARN_TICKET_PCT) {
+      return { ticket: false, kind: "info", watch: true, note: "No ticket yet: " + (row.used / row.limit * 100).toFixed(1) + "% used, ticket from " + WARN_TICKET_PCT + "% (" + Math.ceil(row.limit * WARN_TICKET_PCT / 100).toLocaleString("en-US") + ")" };
     }
     if (alert.env === "Production" && row.status === "limit") return { ticket: true, type: "Incident", prio: "P2", key: "Production|Incident|P2" };
     if (alert.env === "Production" && row.status === "warn") return { ticket: true, type: "Service Request", prio: "P3", key: "Production|Service Request|P3" };
@@ -256,14 +277,16 @@ function analyse(text) {
       items.push({ alert: a, row: r, c: c });
     });
   });
-  return { alerts: alerts, items: items };
+  var skipped = [];
+  alerts.forEach(function (a) { skipped = skipped.concat(a.skipped || []); });
+  return { alerts: alerts, items: items, skipped: skipped };
 }
 
 function fmt(n) { return n.toLocaleString("en-US"); }
 
 function rowLine(it) {
   var r = it.row;
-  return "- " + r.name + ": max/used " + fmt(r.used) + ", limit " + fmt(r.limit) + ", warn " + fmt(r.warn) + " (" + (r.status === "limit" ? "limit exceeded" : "warn exceeded") + ")";
+  return "- " + r.name + ": max/used " + fmt(r.used) + ", limit " + fmt(r.limit) + ", warn " + fmt(r.warn) + (r.limit > 0 ? ", " + Math.round(r.used / r.limit * 100) + "% used" : "") + " (" + (r.status === "limit" ? "limit exceeded" : "warn exceeded") + ")";
 }
 
 function buildTickets(res, mode) {
@@ -372,6 +395,8 @@ function render() {
   var tickets = buildTickets(res, mode);
   var rowsN = res.items.length;
   var noTicket = res.items.filter(function (i) { return !i.c.ticket; }).length;
+  if (!text.trim()) setBanner({ cls: "grey", title: "Paste an alert email to start", sub: "The result shows here and stays at the top while you scroll.", lines: [] });
+  else setBanner(verdict(res, tickets));
 
   var sum = $("sum"); sum.textContent = "";
   var al = $("alerts-line");
@@ -382,7 +407,7 @@ function render() {
     var hasP2 = tickets.some(function (t) { return t.prio === "P2"; });
     sum.appendChild(tile(tickets.length ? (hasP2 ? "crit" : "act") : "ok", String(tickets.length), tickets.length ? (tickets.length === 1 ? "ticket to raise" : "tickets to raise") : "tickets to raise under the SOP"));
     sum.appendChild(tile("", String(noTicket), "of " + rowsN + " rows need no ticket under the SOP"));
-    al.textContent = "Read " + res.alerts.length + (res.alerts.length === 1 ? " alert: " : " alerts: ") + res.alerts.map(function (a) { return a.env + " " + a.realm; }).join(", ") + ".";
+    al.textContent = (res.skipped && res.skipped.length ? "Lines not read: " + res.skipped.join(" || ") + ". " : "") + "Read " + res.alerts.length + (res.alerts.length === 1 ? " alert: " : " alerts: ") + res.alerts.map(function (a) { return a.env + " " + a.realm; }).join(", ") + ".";
   }
 
   var list = $("tk-list"); list.textContent = "";
@@ -428,13 +453,10 @@ function render() {
 }
 
 
-function showPopup() {
-  var old = document.getElementById("pop-ov"); if (old) old.remove();
-  var res = analyse($("alert-text").value);
-  var tickets = buildTickets(res, $("grp-quota").checked ? "quota" : "priority");
+function verdict(res, tickets) {
   var cls, title, sub = "", lines = [];
   if (!res.alerts.length) { cls = "grey"; title = "No quota alert found"; sub = "Paste the alert email text (Ctrl+A, Ctrl+C in the mail)."; }
-  else if (!tickets.length) { cls = "green"; title = "No ticket needed"; sub = "Nothing in this alert matches a ticket rule in the SOP."; }
+  else if (!tickets.length) { cls = "green"; title = "No ticket needed"; var wn = res.items.filter(function (i) { return i.c.watch; }).length; sub = "Nothing in this alert matches a ticket rule in the SOP." + (wn ? " " + wn + (wn === 1 ? " row is" : " rows are") + " warn exceeded but under " + WARN_TICKET_PCT + "% used: keep watching." : ""); }
   else {
     var hasP2 = tickets.some(function (t) { return t.prio === "P2"; });
     var hasP3 = tickets.some(function (t) { return t.prio === "P3"; });
@@ -449,6 +471,25 @@ function showPopup() {
     });
     sub = "Assign to " + SOP_GROUP + ". Add your Log Center findings first.";
   }
+  if (res.skipped && res.skipped.length) {
+    var w = "Could not read " + res.skipped.length + " line" + (res.skipped.length === 1 ? "" : "s") + " that say limit/warn exceeded. Check them by hand.";
+    lines.push(w); if (!sub) sub = w;
+    if (cls === "green") cls = "amber";
+  }
+  return { cls: cls, title: title, sub: sub, lines: lines };
+}
+
+function setBanner(v) {
+  $("banner").className = "banner " + v.cls;
+  $("bn-t").textContent = v.title;
+  $("bn-s").textContent = v.lines.length ? v.lines.join("  |  ") : v.sub;
+}
+
+function showPopup() {
+  var old = document.getElementById("pop-ov"); if (old) old.remove();
+  var res = analyse($("alert-text").value);
+  var tickets = buildTickets(res, $("grp-quota").checked ? "quota" : "priority");
+  var v = verdict(res, tickets), cls = v.cls, title = v.title, sub = v.sub, lines = v.lines;
   var ov = el("div", "ov"); ov.id = "pop-ov";
   var box = el("div", "pop " + cls); box.setAttribute("role", "alertdialog");
   box.appendChild(el("div", "bar"));
