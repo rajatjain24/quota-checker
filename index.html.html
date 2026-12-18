@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quota alert checker</title>
+<meta name="claude:search" content="A paste-in checker for Salesforce B2C Commerce quota alert emails. It reads the alert table, applies the daily monitoring SOP matrix (P2 incident, P3 or P4 service request) and writes the ticket text to copy. Also known as quota violation triage tool.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one narrow working column. Input on top, verdict next, ticket text, then the full row table. */
+:root{
+  --bg:#f4f6f8; --panel:#ffffff; --ink:#18212b; --muted:#5b6876; --line:#d9dfe6;
+  --accent:#0f5fa8; --accent-ink:#ffffff;
+  --crit:#b42318; --crit-bg:#fdecea; --warn:#8a5a00; --warn-bg:#fff3d6; --ok:#17663a; --ok-bg:#e3f4ea; --info-bg:#eef1f5;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif; --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#12171d; --panel:#1b222a; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;
+  --accent:#5aa9ee; --accent-ink:#0b1622;
+  --crit:#ff8a7d; --crit-bg:#3a1c19; --warn:#f2c35c; --warn-bg:#352a10; --ok:#6fd49a; --ok-bg:#153023; --info-bg:#222b35; color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#12171d; --panel:#1b222a; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;
+  --accent:#5aa9ee; --accent-ink:#0b1622;
+  --crit:#ff8a7d; --crit-bg:#3a1c19; --warn:#f2c35c; --warn-bg:#352a10; --ok:#6fd49a; --ok-bg:#153023; --info-bg:#222b35; color-scheme:dark;}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;line-height:1.5}
+</style>
+</head>
+<body>
+<style>
+.wrap{max-width:980px;margin:0 auto;padding:24px 16px 56px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:24px;line-height:1.2;margin:0;text-wrap:balance}
+h2{font-size:16px;margin:0 0 10px;text-wrap:balance}
+.lead{margin:6px 0 0;color:var(--muted);max-width:68ch}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
+.local{font-size:13px;color:var(--muted);margin:8px 0 0}
+</style>
+<main class="wrap">
+  <header>
+    <h1>Quota alert checker</h1>
+    <p class="lead">Paste the quota alert email. The page applies the Daily Monitoring SOP matrix and writes the ticket text for you to copy. Nothing leaves your browser.</p>
+  </header>
+
+  <section class="panel" aria-labelledby="in-h">
+    <style>
+      .ctl{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;margin-top:12px}
+      textarea{width:100%;min-height:230px;font-family:var(--mono);font-size:12.5px;line-height:1.5;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;resize:vertical}
+      textarea:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+      button{font:inherit;font-weight:500;border-radius:6px;padding:8px 14px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+      button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+      button:hover{filter:brightness(0.96)}
+      .opt{display:flex;align-items:center;gap:6px;font-size:14px}
+      .tag{font-size:12px;color:var(--muted);margin:0 0 6px}
+      .ov{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+      .pop{background:var(--panel,#fff);color:var(--ink);border:1px solid var(--line);border-radius:12px;max-width:520px;width:100%;padding:22px 24px;box-shadow:0 12px 40px rgba(0,0,0,.4)}
+      .pop h3{margin:0 0 4px;font-size:22px;line-height:1.25}.pop p{margin:4px 0;color:var(--muted)}
+      .pop ul{margin:10px 0 14px;padding-left:20px}.pop li{margin:4px 0;font-size:15px}
+      .pop .bar{height:6px;border-radius:99px;margin-bottom:14px}
+      .pop.red .bar{background:#d92d20}.pop.red h3{color:#d92d20}.pop.amber .bar{background:#f79009}.pop.amber h3{color:#f79009}
+      .pop.blue .bar{background:#2e90fa}.pop.blue h3{color:#2e90fa}.pop.green .bar{background:#12b76a}.pop.green h3{color:#12b76a}.pop.grey .bar{background:#98a2b3}
+
+    </style>
+    <h2 id="in-h">1. Alert email text</h2>
+    <p class="tag" id="sample-tag">Paste the alert email text here. It checks as soon as you paste. You can paste several alerts together.</p>
+    <textarea id="alert-text" spellcheck="false" aria-label="Alert email text"></textarea>
+    <div class="ctl">
+      <button class="primary" id="run-btn" type="button">Check alert</button>
+      <button id="clear-btn" type="button">Clear</button>
+      <button id="example-btn" type="button">Load example</button>
+      <label class="opt"><input type="radio" name="grp" id="grp-prio" value="priority" checked> One ticket per priority</label>
+      <label class="opt"><input type="radio" name="grp" id="grp-quota" value="quota"> One ticket per quota</label>
+    </div>
+    <p class="local">In the email press Ctrl+A, Ctrl+C, paste here (Ctrl+V). Include the subject line if you can. Nothing leaves your computer: the check runs in this page only.</p>
+  </section>
+
+  <section id="verdict" class="panel" aria-live="polite" aria-labelledby="v-h">
+    <style>
+      .sum{display:flex;flex-wrap:wrap;gap:12px}
+      .tile{flex:1 1 220px;border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:var(--info-bg)}
+      .tile b{display:block;font-size:26px;line-height:1.1}
+      .tile span{font-size:13px;color:var(--muted)}
+      .tile.act{background:var(--warn-bg);border-color:transparent}
+      .tile.crit{background:var(--crit-bg);border-color:transparent}
+      .tile.ok{background:var(--ok-bg);border-color:transparent}
+    </style>
+    <h2 id="v-h">2. Result</h2>
+    <div class="sum" id="sum"></div>
+    <p class="local" id="alerts-line"></p>
+  </section>
+
+  <section id="tickets" aria-labelledby="t-h">
+    <style>
+      .tk{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--warn);border-radius:8px;padding:16px;margin-bottom:14px}
+      .tk.p2{border-left-color:var(--crit)}
+      .tk.p4{border-left-color:var(--muted)}
+      .tk-head{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:10px}
+      .pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;background:var(--info-bg);color:var(--ink);white-space:nowrap}
+      .pill.crit{background:var(--crit-bg);color:var(--crit)}
+      .pill.warn{background:var(--warn-bg);color:var(--warn)}
+      .pill.ok{background:var(--ok-bg);color:var(--ok)}
+      .kv{font-size:14px;color:var(--muted);margin:0 0 10px}
+      .kv b{color:var(--ink);font-weight:600}
+      .fld{margin:10px 0 0}
+      .fld-top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px}
+      .fld-top label{font-size:13px;font-weight:600}
+      .fld-top button{padding:4px 10px;font-size:13px}
+      pre.box{margin:0;white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12.5px;line-height:1.55;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;user-select:all}
+      .note{font-size:14px;background:var(--warn-bg);color:var(--warn);border-radius:6px;padding:8px 10px;margin:10px 0 0}
+    </style>
+    <h2 id="t-h">3. Ticket text</h2>
+    <div id="tk-list"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="r-h">
+    <style>
+      .tw{overflow-x:auto}
+      table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:860px}
+      td:last-child{min-width:190px}
+      th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+      th{font-size:12px;color:var(--muted);font-weight:600;text-transform:none}
+      td.n{text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:12.5px}
+      th.n{text-align:right}
+      .steps{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px}
+    </style>
+    <h2 id="r-h">4. Every row in the alert</h2>
+    <div class="tw"><table id="rows"><thead><tr><th>Realm</th><th>Kind</th><th>Quota</th><th class="n">Used</th><th class="n">Limit</th><th class="n">Warn</th><th>Enforced</th><th>Status</th><th>SOP result</th></tr></thead><tbody></tbody></table></div>
+    <p class="local">Why some rows get no ticket: the SOP matrix covers API quotas with Enforced = true. Object quotas are covered only for Japan Content Objects. For rows with Enforced = false, mention them as information in the ticket or ask your lead.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Before you assign the ticket (SOP)</h2>
+    <ol class="steps">
+      <li>Check the alert emails of the other realms (JP, CN, AP12, GCC, IN). The same issue in all realms is one ticket. Different issues are separate tickets.</li>
+      <li>In Business Manager, open Administration, Operations, Quota Status for the details.</li>
+      <li>Do the analysis in SFCC and Log Center, and add the findings to the ticket.</li>
+      <li>Assign the ticket to the L2 group named above.</li>
+    </ol>
+  </section>
+</main>
+
+<script>
+// Core logic for the quota alert checker. No DOM here, so it can be tested in node.
+// SOP matrix (Daily Monitoring - Quota Violation Alert SOP):
+//   Production | API quota | Enforced TRUE | Limit exceeded -> Incident P2
+//   Production | API quota | Enforced TRUE | Warn exceeded  -> Service Request P3
+//   Staging    | API quota | Enforced TRUE | Limit/Warn     -> Service Request P4
+//   Japan Production Content Objects (enforced TRUE): raise ticket, tag Faizan and Chandana (L1 Sapient group).
+//   Limit exceeded -> P3 Incident. Warn exceeded -> SOP gives no priority.
+var SOP_GROUP = "APAC - ZN - O+O.NGLORA - L2";
+
+function num(s) { return Number(String(s).replace(/,/g, "")); }
+
+var HOST_RE = /\b((?:production|staging|stg|development|dev|sandbox)[-.][a-z0-9]+[-.][a-z0-9.\-]*demandware\.net)/i;
+
+function splitAlerts(text) {
+  // One alert starts at each "Instance:" line. Text before the first one is ignored.
+  var lines = text.split(/\r?\n/);
+  var blocks = [], cur = null;
+  lines.forEach(function (ln) {
+    if (/^\s*Instance\s*:/i.test(ln)) { cur = []; blocks.push(cur); }
+    if (cur) cur.push(ln);
+  });
+  if (!blocks.length && HOST_RE.test(text) && /(true|false)\s+(limit exceeded|warn exceeded)/i.test(text)) return [text];
+  return blocks.map(function (b) { return b.join("\n"); });
+}
+
+function parseHost(host) {
+  var h = (host || "").toLowerCase();
+  var env = /^production/.test(h) ? "Production" : /^(staging|stg)/.test(h) ? "Staging" : /^(development|dev|sandbox)/.test(h) ? "Development" : "Unknown";
+  var m = h.match(/^(?:production|staging|stg|development|dev|sandbox)[-.]([a-z0-9]+)[-.]/);
+  var realm = m ? m[1].toUpperCase() : "UNKNOWN";
+  return { env: env, realm: realm };
+}
+
+function parseAlert(block) {
+  var inst = (block.match(/Instance\s*:\s*([^\s]+)/i) || [])[1] || "";
+  if (!inst) { var hm = block.match(HOST_RE); inst = hm ? hm[1] : ""; }
+  var dt = (block.match(/Date\s*Time\s*:\s*(.+)/i) || [])[1] || "";
+  var info = parseHost(inst);
+  var section = "";
+  var rows = [];
+  block.split(/\r?\n/).forEach(function (ln) {
+    if (/Object\s+Quotas\s+Exceeded/i.test(ln)) { section = "Object"; return; }
+    if (/API\s+Quotas\s+Exceeded/i.test(ln)) { section = "API"; return; }
+    var m = ln.match(/^\s*(.*?)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+(true|false)\s+(limit exceeded|warn exceeded)\s*$/i);
+    if (!m) return;
+    var raw = m[1].trim();
+    if (!raw) return;
+    var sec = section || (/\bapi\./.test(raw) ? "API" : "Object");
+    var parts = raw.split(/\t+|\s{2,}/).filter(function (x) { return x; });
+    var cat = "", head;
+    var am = raw.match(/(api\.\S+)/);
+    if (am) { head = am[1]; cat = parts.length >= 2 ? parts[0] : ""; }
+    else if (parts.length >= 2) { cat = parts[0]; head = parts.slice(1).join(" "); }
+    else {
+      head = raw;
+      var known = ["Object Attributes", "Custom Objects", "Content", "Customer", "Marketing", "Order", "Script", "Session", "Catalog", "Product", "Search", "Site"];
+      for (var i = 0; i < known.length; i++) {
+        if (head.indexOf(known[i] + " ") === 0 && head.length > known[i].length + 1) { cat = known[i]; head = head.slice(known[i].length + 1); break; }
+      }
+    }
+    rows.push({
+      section: sec,
+      cat: cat,
+      name: head,
+      used: num(m[2]), limit: num(m[3]), warn: num(m[4]),
+      enforced: m[5].toLowerCase() === "true",
+      status: m[6].toLowerCase() === "limit exceeded" ? "limit" : "warn"
+    });
+  });
+  return { instance: inst, env: info.env, realm: info.realm, dateTime: dt.trim(), rows: rows };
+}
+
+function toIST(dt) {
+  // "Fri Dec 18 17:33:02 GMT 2026" -> "2026-12-18 23:03 IST"
+  var m = dt.match(/([A-Za-z]{3})\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+GMT\s+(\d{4})/);
+  if (!m) return "";
+  var mon = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 }[m[2]];
+  if (mon === undefined) return "";
+  var t = Date.UTC(+m[7], mon, +m[3], +m[4], +m[5], +m[6]) + 330 * 60000;
+  var d = new Date(t);
+  function p(n) { return (n < 10 ? "0" : "") + n; }
+  return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + " IST";
+}
+
+function classify(alert, row) {
+  var stateTxt = row.status === "limit" ? "limit exceeded" : "warn exceeded";
+  var isJPContent = alert.realm === "JP" && /content objects/i.test(row.name);
+  if (row.section === "API") {
+    if (!row.enforced) {
+      return { ticket: false, kind: "info", note: "No ticket (Enforced = false)" };
+    }
+    if (alert.env === "Production" && row.status === "limit") return { ticket: true, type: "Incident", prio: "P2", key: "Production|Incident|P2" };
+    if (alert.env === "Production" && row.status === "warn") return { ticket: true, type: "Service Request", prio: "P3", key: "Production|Service Request|P3" };
+    if (alert.env === "Staging") return { ticket: true, type: "Service Request", prio: "P4", key: "Staging|Service Request|P4" };
+    return { ticket: false, kind: "info", note: "No ticket (environment " + alert.env + " not in the SOP)" };
+  }
+  // Object quotas
+  if (isJPContent && alert.env === "Production" && row.enforced) {
+    if (row.status === "limit") return { ticket: true, type: "Incident", prio: "P3", key: "JP Content Objects|Incident|P3", tag: "Tag Faizan and Chandana in the L1 Sapient group (SOP: Japan Content Objects)." };
+    return { ticket: true, type: "Ticket (priority not stated in the SOP)", prio: "ask lead", key: "JP Content Objects|warn", tag: "Tag Faizan and Chandana in the L1 Sapient group (SOP: Japan Content Objects). The SOP gives no priority for the warn level, so confirm it with your lead." };
+  }
+  return { ticket: false, kind: "info", note: "No ticket (object quota)" };
+}
+
+function analyse(text) {
+  var alerts = splitAlerts(text).map(parseAlert);
+  var items = [];
+  alerts.forEach(function (a) {
+    a.rows.forEach(function (r) {
+      var c = classify(a, r);
+      items.push({ alert: a, row: r, c: c });
+    });
+  });
+  return { alerts: alerts, items: items };
+}
+
+function fmt(n) { return n.toLocaleString("en-US"); }
+
+function rowLine(it) {
+  var r = it.row;
+  return "- " + r.name + ": max/used " + fmt(r.used) + ", limit " + fmt(r.limit) + ", warn " + fmt(r.warn) + " (" + (r.status === "limit" ? "limit exceeded" : "warn exceeded") + ")";
+}
+
+function buildTickets(res, mode) {
+  // mode "priority": one ticket per environment+type+priority (all quotas, all realms together)
+  // mode "quota": one ticket per quota
+  var groups = {};
+  var order = [];
+  res.items.forEach(function (it) {
+    if (!it.c.ticket) return;
+    var k = it.c.key + (mode === "quota" ? "|" + it.row.name + "|" + it.row.status : "");
+    if (!groups[k]) { groups[k] = { c: it.c, items: [] }; order.push(k); }
+    groups[k].items.push(it);
+  });
+  return order.map(function (k) {
+    var g = groups[k];
+    var realms = [], instances = [];
+    g.items.forEach(function (it) {
+      if (realms.indexOf(it.alert.realm) < 0) realms.push(it.alert.realm);
+      if (instances.indexOf(it.alert.instance) < 0) instances.push(it.alert.instance);
+    });
+    var byInst = {};
+    g.items.forEach(function (it) {
+      var key = it.alert.instance;
+      if (!byInst[key]) byInst[key] = { alert: it.alert, rows: [] };
+      byInst[key].rows.push(it);
+    });
+    var quotas = [];
+    g.items.forEach(function (it) { if (quotas.indexOf(it.row.name) < 0) quotas.push(it.row.name); });
+    var env = g.items[0].alert.env;
+    var states = [];
+    g.items.forEach(function (it) { var s = it.row.status === "limit" ? "limit exceeded" : "warn exceeded"; if (states.indexOf(s) < 0) states.push(s); });
+    var quotaTxt = quotas.length > 3 ? quotas.slice(0, 3).join(", ") + " and " + (quotas.length - 3) + " more" : quotas.join(", ");
+    var short = "Daily Monitoring - Quota Violation - " + instances.join(", ") + " - " + quotaTxt + " " + states.join(" / ");
+    var desc = [];
+    desc.push("Alert received: Salesforce B2C Commerce - Quota Violation alert.");
+    Object.keys(byInst).forEach(function (inst) {
+      var b = byInst[inst];
+      var ist = toIST(b.alert.dateTime);
+      desc.push("");
+      desc.push("Instance: " + inst + " (" + env + ")");
+      desc.push("Alert time: " + (b.alert.dateTime || "(not in the pasted text, add it from the mail)") + (ist ? " = " + ist : ""));
+      desc.push("Quotas with Enforced = true:");
+      b.rows.forEach(function (it) { desc.push(rowLine(it)); });
+    });
+    if (realms.length > 1) { desc.push(""); desc.push("Same issue in realms: " + realms.join(", ") + " (one ticket, as per the SOP)."); }
+    desc.push("");
+    desc.push("Analysis from SFCC / Log Center: (add your findings here before assigning)");
+    desc.push("");
+    desc.push("Please check the cause of the quota usage and advise any action needed. The alert screenshot is attached.");
+    return {
+      type: g.c.type, prio: g.c.prio, env: env, realms: realms, group: SOP_GROUP,
+      tag: g.c.tag || "", short: short, description: desc.join("\n")
+    };
+  });
+}
+
+
+</script>
+<script>
+var SAMPLE = "Salesforce B2C Commerce - Quotas Alert\n\nInstance: production-cn-loreal.demandware.net\nDate Time: Fri Dec 18 17:33:02 GMT 2026\n\nObject Quotas Exceeded:\n[Category]\t[Quota]\t[Used]\t[Limit]\t[Warn]\t[Enforced]\t[Status]\nContent\tContent Objects\t139,107\t100,000\t60,000\tfalse\tlimit exceeded\nContent\tFolders\t8,796\t10,000\t6,000\ttrue\twarn exceeded\nCustom Objects\tObject Type Definitions\t315\t300\t180\tfalse\tlimit exceeded\nCustomer\tCustomer Groups\t553\t500\t300\tfalse\tlimit exceeded\nMarketing\tCoupon Definitions\t1,189\t1,500\t900\ttrue\twarn exceeded\nMarketing\tPromotions\t8,003\t10,000\t6,000\ttrue\twarn exceeded\n\nAPI Quotas Exceeded:\n[Category]\t[Quota]\t[Max]\t[Limit]\t[Warn]\t[Enforced]\t[Status]\nOrder\tMultiple Orders in Commit\t17\t1\t1\tfalse\tlimit exceeded\nScript\tapi.jsJSONStringLength\t3,067,204\t1,000,000\t600,000\tfalse\tlimit exceeded\nScript\tapi.jsObjectSize\t2,000\t2,000\t1,200\ttrue\twarn exceeded\nScript\tapi.jsStringLength\t1,293,579\t1,000,000\t600,000\tfalse\tlimit exceeded\nSession\tapi.session.maxStringLength\t1,529\t2,000\t1,200\ttrue\twarn exceeded";
+var $ = function (id) { return document.getElementById(id); };
+
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function copyText(text, btn) {
+  var done = function (ok) {
+    var old = btn.getAttribute("data-label") || btn.textContent;
+    btn.setAttribute("data-label", old);
+    btn.textContent = ok ? "Copied" : "Select the text and copy";
+    setTimeout(function () { btn.textContent = old; }, 1800);
+  };
+  try {
+    navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+  } catch (e) { done(false); }
+}
+
+function field(label, text) {
+  var wrap = el("div", "fld");
+  var top = el("div", "fld-top");
+  var lab = el("label", "", label);
+  var btn = el("button", "", "Copy");
+  btn.type = "button";
+  btn.addEventListener("click", function () { copyText(text, btn); });
+  top.appendChild(lab); top.appendChild(btn);
+  var box = el("pre", "box", text);
+  wrap.appendChild(top); wrap.appendChild(box);
+  return wrap;
+}
+
+function tile(cls, big, small) {
+  var t = el("div", "tile " + cls);
+  t.appendChild(el("b", "", big));
+  t.appendChild(el("span", "", small));
+  return t;
+}
+
+function render() {
+  var text = $("alert-text").value;
+  var mode = $("grp-quota").checked ? "quota" : "priority";
+  var res = analyse(text);
+  var tickets = buildTickets(res, mode);
+  var rowsN = res.items.length;
+  var noTicket = res.items.filter(function (i) { return !i.c.ticket; }).length;
+
+  var sum = $("sum"); sum.textContent = "";
+  var al = $("alerts-line");
+  if (!res.alerts.length) {
+    sum.appendChild(tile("", "No alert found", "Paste text that contains the Instance line and the quota tables."));
+    al.textContent = "";
+  } else {
+    var hasP2 = tickets.some(function (t) { return t.prio === "P2"; });
+    sum.appendChild(tile(tickets.length ? (hasP2 ? "crit" : "act") : "ok", String(tickets.length), tickets.length ? (tickets.length === 1 ? "ticket to raise" : "tickets to raise") : "tickets to raise under the SOP"));
+    sum.appendChild(tile("", String(noTicket), "of " + rowsN + " rows need no ticket under the SOP"));
+    al.textContent = "Read " + res.alerts.length + (res.alerts.length === 1 ? " alert: " : " alerts: ") + res.alerts.map(function (a) { return a.env + " " + a.realm; }).join(", ") + ".";
+  }
+
+  var list = $("tk-list"); list.textContent = "";
+  if (!tickets.length) {
+    var none = el("p", "local", res.alerts.length ? "No row in this alert matches a ticket rule. Rows with Enforced = false and object quotas are listed below as information." : "Nothing to show yet.");
+    list.appendChild(none);
+  }
+  tickets.forEach(function (t) {
+    var cls = "tk" + (t.prio === "P2" ? " p2" : t.prio === "P4" ? " p4" : "");
+    var card = el("div", cls);
+    var head = el("div", "tk-head");
+    head.appendChild(el("span", "pill " + (t.prio === "P2" ? "crit" : t.prio === "P3" ? "warn" : ""), t.type + " " + t.prio));
+    head.appendChild(el("span", "pill", t.env));
+    head.appendChild(el("span", "pill", "Realms: " + t.realms.join(", ")));
+    card.appendChild(head);
+    var kv = el("p", "kv");
+    kv.appendChild(document.createTextNode("Assign to "));
+    kv.appendChild(el("b", "", t.group));
+    card.appendChild(kv);
+    card.appendChild(field("Short description", t.short));
+    card.appendChild(field("Description", t.description));
+    if (t.tag) card.appendChild(el("p", "note", t.tag));
+    list.appendChild(card);
+  });
+
+  var tb = $("rows").querySelector("tbody"); tb.textContent = "";
+  res.items.forEach(function (it) {
+    var tr = el("tr");
+    tr.appendChild(el("td", "", it.alert.env + " " + it.alert.realm));
+    tr.appendChild(el("td", "", it.row.section));
+    tr.appendChild(el("td", "", it.row.name));
+    tr.appendChild(el("td", "n", it.row.used.toLocaleString("en-US")));
+    tr.appendChild(el("td", "n", it.row.limit.toLocaleString("en-US")));
+    tr.appendChild(el("td", "n", it.row.warn.toLocaleString("en-US")));
+    tr.appendChild(el("td", "", it.row.enforced ? "true" : "false"));
+    var st = el("td"); st.appendChild(el("span", "pill " + (it.row.status === "limit" ? "crit" : "warn"), it.row.status === "limit" ? "limit exceeded" : "warn exceeded")); tr.appendChild(st);
+    var rs = el("td");
+    if (it.c.ticket) rs.appendChild(el("span", "pill " + (it.c.prio === "P2" ? "crit" : "warn"), it.c.type + " " + it.c.prio));
+    else rs.appendChild(el("span", "", it.c.note));
+    tr.appendChild(rs);
+    tb.appendChild(tr);
+  });
+}
+
+
+function showPopup() {
+  var old = document.getElementById("pop-ov"); if (old) old.remove();
+  var res = analyse($("alert-text").value);
+  var tickets = buildTickets(res, $("grp-quota").checked ? "quota" : "priority");
+  var cls, title, sub = "", lines = [];
+  if (!res.alerts.length) { cls = "grey"; title = "No quota alert found"; sub = "Paste the alert email text (Ctrl+A, Ctrl+C in the mail)."; }
+  else if (!tickets.length) { cls = "green"; title = "No ticket needed"; sub = "Nothing in this alert matches a ticket rule in the SOP."; }
+  else {
+    var hasP2 = tickets.some(function (t) { return t.prio === "P2"; });
+    var hasP3 = tickets.some(function (t) { return t.prio === "P3"; });
+    cls = hasP2 ? "red" : hasP3 ? "amber" : "blue";
+    if (tickets.length === 1) {
+      var t0 = tickets[0];
+      title = t0.type === "Incident" ? "Incident " + t0.prio + " needed" : t0.type === "Service Request" ? "Service Request (RITM) " + t0.prio + " needed" : "Ticket needed (" + t0.prio + ")";
+    } else title = tickets.length + " tickets needed";
+    tickets.forEach(function (t) {
+      var kind = t.type === "Incident" ? "Incident" : t.type === "Service Request" ? "Service Request (RITM)" : "Ticket";
+      lines.push(kind + " " + t.prio + " | " + t.env + " " + t.realms.join(", ") + (t.tag ? " | " + t.tag : ""));
+    });
+    sub = "Assign to " + SOP_GROUP + ". Add your Log Center findings first.";
+  }
+  var ov = el("div", "ov"); ov.id = "pop-ov";
+  var box = el("div", "pop " + cls); box.setAttribute("role", "alertdialog");
+  box.appendChild(el("div", "bar"));
+  box.appendChild(el("h3", "", title));
+  if (sub) box.appendChild(el("p", "", sub));
+  if (lines.length) { var ul = el("ul"); lines.forEach(function (l) { ul.appendChild(el("li", "", l)); }); box.appendChild(ul); }
+  var ok = el("button", "primary", tickets.length ? "OK, show ticket text" : "OK"); ok.type = "button";
+  function close() { ov.remove(); document.removeEventListener("keydown", esc); }
+  function esc(e) { if (e.key === "Escape") close(); }
+  ok.addEventListener("click", close);
+  ov.addEventListener("click", function (e) { if (e.target === ov) close(); });
+  document.addEventListener("keydown", esc);
+  box.appendChild(ok); ov.appendChild(box); document.body.appendChild(ov); ok.focus();
+}
+function check() { render(); showPopup(); }
+
+var timer;
+function later() { clearTimeout(timer); timer = setTimeout(render, 250); }
+$("run-btn").addEventListener("click", check);
+$("clear-btn").addEventListener("click", function () { $("alert-text").value = ""; $("sample-tag").textContent = "Paste an alert email below."; render(); });
+$("example-btn").addEventListener("click", function () { $("alert-text").value = SAMPLE; $("sample-tag").textContent = "Example loaded: the CN daily summary of 18 Dec 2026. Replace it with your own alert."; render(); });
+$("alert-text").addEventListener("input", function () { $("sample-tag").textContent = "Your alert text."; later(); });
+$("alert-text").addEventListener("paste", function () { setTimeout(check, 50); });
+$("grp-prio").addEventListener("change", render);
+$("grp-quota").addEventListener("change", render);
+$("sample-tag").textContent = "Paste the alert email text here. It checks as soon as you paste. You can paste several alerts together.";
+render();
+</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('input,textarea,select').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+</body>
+</html>
